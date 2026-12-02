@@ -82,7 +82,14 @@ where
 
     let column_width = core::cmp::max(inner_width / columns, 1);
     options.width = column_width;
-    let last_column_padding = " ".repeat(inner_width % column_width);
+    // The columns use `column_width * columns` of the inner width. The
+    // last column absorbs the leftover so the columns fill `inner_width`
+    // exactly. The subtraction is saturating because `column_width` is
+    // clamped up to 1, which can make the product exceed `inner_width`
+    // when the columns do not fit. The multiplication is saturating
+    // because `columns` is unbounded.
+    let last_column_padding =
+        " ".repeat(inner_width.saturating_sub(column_width.saturating_mul(columns)));
     let wrapped_lines = wrap(text, options);
     let lines_per_column =
         wrapped_lines.len() / columns + usize::from(wrapped_lines.len() % columns > 0);
@@ -225,6 +232,19 @@ mod tests {
                 "----> y !!!   <----"
             ]
         );
+    }
+
+    #[test]
+    fn wrap_columns_last_column_absorbs_excess() {
+        // The inner width is 8 and each of the 3 columns is 8/3 = 2
+        // wide, so the columns use 6 of the 8 available columns. The
+        // last column must absorb the remaining 2 so that every line
+        // spans the full requested width.
+        let lines = wrap_columns("a b c d e f", 3, 8, "", "", "");
+        assert_eq!(lines, vec!["a c e   ", "b d f   "]);
+        for line in &lines {
+            assert_eq!(display_width(line), 8);
+        }
     }
 
     #[test]
