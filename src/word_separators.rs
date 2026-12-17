@@ -265,6 +265,12 @@ const SHY: char = '\u{00ad}';
 fn find_words_unicode_break_properties<'a>(
     line: &'a str,
 ) -> Box<dyn Iterator<Item = Word<'a>> + 'a> {
+    // Only ESC can start an escape sequence. Without one, the stripped
+    // string is the line itself, and the indices are the same.
+    if !line.contains('\x1b') {
+        return find_words_unicode_break_properties_no_escapes(line);
+    }
+
     // Construct an iterator over (original index, stripped index)
     // tuples. We find the Unicode linebreaks on a stripped string,
     // but we need the original indices so we can form words based on
@@ -318,6 +324,47 @@ fn find_words_unicode_break_properties<'a>(
                 start = orig_idx;
                 return Some(word);
             }
+        }
+
+        if start < line.len() {
+            let word = Word::from(&line[start..]);
+            start = line.len();
+            return Some(word);
+        }
+
+        None
+    }))
+}
+
+/// Like [`find_words_unicode_break_properties`] for a line without
+/// ANSI escape sequences.
+#[cfg(feature = "unicode-linebreak")]
+fn find_words_unicode_break_properties_no_escapes<'a>(
+    line: &'a str,
+) -> Box<dyn Iterator<Item = Word<'a>> + 'a> {
+    let opportunities_vec = LINE_SEGMENTER.with(|segmenter| {
+        segmenter
+            .segment_str(line)
+            .filter(|&idx| idx > 0)
+            .filter(|&idx| {
+                #[allow(clippy::match_like_matches_macro)]
+                match &line[..idx].chars().next_back() {
+                    Some('-') => false,
+                    Some(SHY) => false,
+                    _ => true,
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut opportunities = opportunities_vec.into_iter();
+    opportunities.next_back();
+
+    let mut start = 0;
+    Box::new(core::iter::from_fn(move || {
+        if let Some(idx) = opportunities.next() {
+            let word = Word::from(&line[start..idx]);
+            start = idx;
+            return Some(word);
         }
 
         if start < line.len() {
