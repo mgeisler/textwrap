@@ -286,7 +286,10 @@ fn find_words_unicode_break_properties<'a>(
     let opportunities_vec = LINE_SEGMENTER.with(|segmenter| {
         segmenter
             .segment_str(&stripped)
-            .filter(|&idx| idx > 0)
+            // The final break opportunity is ignored since we add the last
+            // word below using &line[start..]. This ensures that we correctly
+            // include a trailing ANSI escape sequence.
+            .filter(|&idx| idx > 0 && idx < stripped.len())
             .filter(|&idx| {
                 #[allow(clippy::match_like_matches_macro)]
                 match &stripped[..idx].chars().next_back() {
@@ -304,11 +307,6 @@ fn find_words_unicode_break_properties<'a>(
             .collect::<Vec<_>>()
     });
     let mut opportunities = opportunities_vec.into_iter();
-
-    // Remove final break opportunity, we will add it below using
-    // &line[start..]; This ensures that we correctly include a
-    // trailing ANSI escape sequence.
-    opportunities.next_back();
 
     let mut start = 0;
     Box::new(core::iter::from_fn(move || {
@@ -434,7 +432,8 @@ mod tests {
         ["foo-bar", ["foo-bar"], ["foo-bar"]],
         ["foo- bar", ["foo- ", "bar"], ["foo- ", "bar"]],
         ["foo - bar", ["foo ", "- ", "bar"], ["foo ", "- ", "bar"]],
-        ["foo -bar", ["foo ", "-bar"], ["foo ", "-bar"]]
+        ["foo -bar", ["foo ", "-bar"], ["foo ", "-bar"]],
+        ["foo bar-", ["foo ", "bar-"], ["foo ", "bar-"]]
     );
 
     test_find_words!(
