@@ -320,6 +320,15 @@ mod tests {
     }
 
     #[test]
+    fn wrap_trailing_hyphen() {
+        assert_eq!(wrap("foo bar-", 5), vec!["foo", "bar-"]);
+        assert_eq!(
+            wrap("see the file foo-", 8),
+            vec!["see the", "file", "foo-"]
+        );
+    }
+
+    #[test]
     fn to_be_or_not() {
         assert_eq!(
             wrap(
