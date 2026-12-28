@@ -85,7 +85,7 @@ pub enum WordSeparator {
     /// (Hyphen-Minus) and U+00AD (Soft Hyphen) don’t create a line break:
     /// to allow a line break at a hyphen, use
     /// [`WordSplitter::HyphenSplitter`](crate::WordSplitter::HyphenSplitter).
-    /// Soft hyphens are not currently supported.
+    /// When wrapping, a soft hyphen is visible only at a line break.
     ///
     /// # Examples
     ///
@@ -253,12 +253,8 @@ fn strip_ansi_escape_sequences(text: &str) -> String {
     result
 }
 
-/// Soft hyphen, also knows as a “shy hyphen”. Should show up as ‘-’
-/// if a line is broken at this point, and otherwise be invisible.
-/// Textwrap does not currently support breaking words at soft
-/// hyphens.
-#[cfg(feature = "unicode-linebreak")]
-const SHY: char = '\u{00ad}';
+/// A soft hyphen marks a possible break without occupying a column.
+pub(crate) const SHY: char = '\u{00ad}';
 
 /// Find words in line. ANSI escape sequences are ignored in `line`.
 #[cfg(feature = "unicode-linebreak")]
@@ -293,9 +289,7 @@ fn find_words_unicode_break_properties<'a>(
                     // We suppress breaks at ‘-’ since we want to control
                     // this via the WordSplitter.
                     Some('-') => false,
-                    // Soft hyphens are currently not supported since we
-                    // require all `Word` fragments to be continuous in
-                    // the input string.
+                    // Wrapping handles discretionary hyphens separately.
                     Some(SHY) => false,
                     // Other breaks should be fine!
                     _ => true,

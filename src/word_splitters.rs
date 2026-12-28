@@ -174,9 +174,19 @@ pub fn split_words<'a, I>(
 where
     I: IntoIterator<Item = Word<'a>>,
 {
+    split_words_at(words, move |word| word_splitter.split_points(word))
+}
+
+pub(crate) fn split_words_at<'a, I>(
+    words: I,
+    mut points: impl FnMut(&Word<'a>) -> Vec<usize>,
+) -> impl Iterator<Item = Word<'a>>
+where
+    I: IntoIterator<Item = Word<'a>>,
+{
     words.into_iter().flat_map(move |word| {
         let mut prev = 0;
-        let mut split_points = word_splitter.split_points(&word).into_iter();
+        let mut split_points = points(&word).into_iter();
         core::iter::from_fn(move || {
             if let Some(idx) = split_points.next() {
                 let need_hyphen = !word[..idx].ends_with('-');

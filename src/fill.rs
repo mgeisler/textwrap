@@ -1,5 +1,6 @@
 //! Functions for filling text.
 
+use crate::word_separators::SHY;
 use crate::{Options, WordSeparator, wrap, wrap_algorithms};
 
 use alloc::string::String;
@@ -42,7 +43,11 @@ where
 {
     let options = width_or_options.into();
 
-    if text.len() < options.width && !text.contains('\n') && options.initial_indent.is_empty() {
+    if text.len() < options.width
+        && !text.contains('\n')
+        && options.initial_indent.is_empty()
+        && !text.contains(SHY)
+    {
         String::from(text.trim_end_matches(' '))
     } else {
         fill_slow_path(text, options)
@@ -163,6 +168,32 @@ mod tests {
     #[test]
     fn fill_simple() {
         assert_eq!(fill("foo bar baz", 10), "foo bar\nbaz");
+    }
+
+    #[test]
+    fn fill_soft_hyphens() {
+        assert_eq!(fill("ab\u{ad}cd", 80), "abcd");
+        assert_eq!(fill("ab\u{ad}cd\nef\u{ad}gh", 3), "ab-\ncd\nef-\ngh");
+        let options = Options::new(4).subsequent_indent(" ");
+        assert_eq!(fill("x\nab\u{ad}cd", options), "x\n ab-\n cd");
+        let options = Options::new(5)
+            .initial_indent("* ")
+            .subsequent_indent("  ")
+            .line_ending(crate::LineEnding::CRLF);
+        assert_eq!(
+            fill("ab\u{ad}cd\r\nx\u{ad}y", options),
+            "* ab-\r\n  cd\r\n  xy"
+        );
+    }
+
+    #[test]
+    fn fill_soft_hyphens_without_break_points() {
+        let options = Options::new(5).initial_indent("  ");
+        assert_eq!(fill("x\nab\u{ad} c", &options), "  x\nab c");
+        let options = options
+            .break_words(false)
+            .word_splitter(crate::WordSplitter::NoHyphenation);
+        assert_eq!(fill("x\na\u{ad}b c", options), "  x\nab c");
     }
 
     #[test]

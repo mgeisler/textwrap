@@ -1,11 +1,13 @@
 //! Functions for wrapping text.
 
 use alloc::borrow::{Cow, ToOwned};
+use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::Options;
-use crate::core::{Word, break_words, display_width};
-use crate::word_splitters::split_words;
+use crate::core::{Word, break_words, display_width, skip_ansi_escape_sequence};
+use crate::word_separators::SHY;
+use crate::word_splitters::split_words_at;
+use crate::{Options, WordSplitter};
 
 /// Wrap a line of text at a given width.
 ///
@@ -14,6 +16,9 @@ use crate::word_splitters::split_words;
 /// `&str` if possible. The lines do not have trailing whitespace,
 /// including a final `'\n'`. Please use [`fill()`](crate::fill()) if
 /// you need a [`String`] instead.
+///
+/// With the default word splitter, a soft hyphen (U+00AD) becomes
+/// a `-` when used to break a word and disappears otherwise.
 ///
 /// The easiest way to use this function is to pass an integer for
 /// `width_or_options`:
@@ -203,7 +208,7 @@ pub(crate) fn wrap_single_line<'a>(
     } else {
         options.subsequent_indent
     };
-    if line.len() < options.width && indent.is_empty() {
+    if line.len() < options.width && indent.is_empty() && !line.contains(SHY) {
         if options.preserve_trailing_space {
             lines.push(Cow::from(line));
         } else {
@@ -212,6 +217,66 @@ pub(crate) fn wrap_single_line<'a>(
     } else {
         wrap_single_line_slow_path(line, options, lines)
     }
+}
+
+struct Escape<'a> {
+    offset: usize,
+    sequence: &'a str,
+    after_marker: bool,
+}
+
+impl Escape<'_> {
+    fn resets_color(&self) -> bool {
+        self.sequence
+            .strip_prefix("\x1b[")
+            .and_then(|s| s.strip_suffix('m'))
+            .is_some_and(|s| s.split(';').all(|p| matches!(p, "" | "0" | "39" | "49")))
+    }
+}
+
+/// Use the same byte offsets for Unicode, hard and soft breaks. Keep
+/// ANSI sequences out of the layout text and restore them verbatim.
+fn remove_soft_hyphens(line: &str, split: bool) -> (Cow<'_, str>, Vec<usize>, Vec<Escape<'_>>) {
+    if !line.contains(SHY) {
+        return (Cow::Borrowed(line), Vec::new(), Vec::new());
+    }
+
+    let mut text = String::with_capacity(line.len());
+    let mut breaks = Vec::new();
+    let mut escapes = Vec::new();
+    let mut in_word = false;
+    let mut pending = false;
+    let mut chars = line.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if skip_ansi_escape_sequence(ch, &mut chars.by_ref().map(|(_, ch)| ch)) {
+            escapes.push(Escape {
+                offset: text.len(),
+                sequence: &line[idx..chars.offset()],
+                after_marker: pending,
+            });
+        } else if ch == SHY {
+            pending = split && in_word;
+        } else {
+            in_word = !ch.is_whitespace();
+            // Don't separate a zero-width accent from its base.
+            if pending && in_word && display_width(&line[idx..chars.offset()]) > 0 {
+                breaks.push(text.len());
+            }
+            pending = false;
+            text.push(ch);
+        }
+    }
+    // Leave ANSI placement to the normal wrapping path when possible.
+    // OSC payloads can themselves contain spaces, hyphens or U+00AD.
+    if breaks.is_empty()
+        && !escapes.is_empty()
+        && escapes
+            .iter()
+            .all(|esc| !esc.sequence.starts_with("\x1b]") && !esc.sequence.contains(SHY))
+    {
+        return (Cow::Owned(line.replace(SHY, "")), breaks, Vec::new());
+    }
+    (Cow::Owned(text), breaks, escapes)
 }
 
 /// Wrap a single line of text.
@@ -228,12 +293,88 @@ pub(crate) fn wrap_single_line_slow_path<'a>(
     let subsequent_width = options
         .width
         .saturating_sub(display_width(options.subsequent_indent));
-    let line_widths = [initial_width, subsequent_width];
-
-    let words = options.word_separator.find_words(line);
-    let split_words = split_words(words, &options.word_splitter);
+    let split = !matches!(
+        options.word_splitter,
+        WordSplitter::NoHyphenation | WordSplitter::Custom(_)
+    );
+    let (line, breaks, escapes) = remove_soft_hyphens(line, split);
+    let indent = if lines.is_empty() {
+        options.initial_indent
+    } else {
+        options.subsequent_indent
+    };
+    if line.is_empty() && !escapes.is_empty() {
+        let mut result = indent.to_owned();
+        result.extend(escapes.into_iter().map(|esc| esc.sequence));
+        lines.push(Cow::Owned(result));
+        return;
+    }
+    if escapes.is_empty() && line.len() < options.width && indent.is_empty() {
+        if let Cow::Owned(mut text) = line {
+            if !options.preserve_trailing_space {
+                text.truncate(text.trim_end_matches(' ').len());
+            }
+            lines.push(Cow::Owned(text));
+            return;
+        }
+    }
+    let mut escapes = escapes.into_iter().peekable();
+    let words = options.word_separator.find_words(&line);
+    // A discretionary break after an explicit newline must fit
+    // beside the subsequent indent.
+    let line_widths = if !breaks.is_empty() && !lines.is_empty() {
+        [subsequent_width; 2]
+    } else {
+        [initial_width, subsequent_width]
+    };
+    let mut remaining = breaks.as_slice();
+    let mut offset = 0;
+    let custom =
+        matches!(line, Cow::Owned(_)) && matches!(options.word_splitter, WordSplitter::Custom(_));
+    let split_words = split_words_at(words, |word| {
+        if remaining.is_empty() {
+            let mut points = options.word_splitter.split_points(word);
+            // Removing a marker can put a custom split at the very
+            // end of the word. Keep the following whitespace intact.
+            if custom && !word.whitespace.is_empty() {
+                points.retain(|&pos| pos != word.len());
+            }
+            return points;
+        }
+        let start = offset;
+        let end = start + word.len();
+        offset = end + word.whitespace.len();
+        if remaining[0] > end {
+            return options.word_splitter.split_points(word);
+        }
+        let (marked, rest) = remaining.split_at(remaining.partition_point(|&pos| pos <= end));
+        remaining = rest;
+        // Explicit hyphenation takes precedence over a dictionary.
+        let mut points: Vec<_> = marked.iter().map(|pos| pos - start).collect();
+        if options.word_splitter == WordSplitter::HyphenSplitter && word.contains('-') {
+            points.extend(options.word_splitter.split_points(word));
+            points.sort_unstable();
+            points.dedup();
+        }
+        points
+    });
     let broken_words = if options.break_words {
         let mut broken_words = break_words(split_words, line_widths[1]);
+        if !breaks.is_empty() {
+            // A forced break can fill the entire line, leaving no
+            // column for a discretionary hyphen. The first line can
+            // have more space than the following lines.
+            let mut end = 0;
+            let mut first = line_widths[0];
+            for word in &mut broken_words {
+                end += word.len();
+                if word.width >= subsequent_width.max(first) && breaks.binary_search(&end).is_ok() {
+                    word.penalty = "";
+                }
+                end += word.whitespace.len();
+                first = first.saturating_sub(word.width + word.whitespace.len());
+            }
+        }
         if !options.initial_indent.is_empty() {
             // Without this, the first word will always go into the
             // first line. However, since we break words based on the
@@ -280,14 +421,40 @@ pub(crate) fn wrap_single_line_slow_path<'a>(
             Cow::from("")
         };
 
-        if last_word.penalty.is_empty() && options.preserve_trailing_space {
-            result += &line[idx..idx + len];
+        let end = if last_word.penalty.is_empty() && options.preserve_trailing_space {
+            idx + len
         } else {
-            result += &line[idx..idx + len - last_word.whitespace.len()];
+            idx + len - last_word.whitespace.len()
+        };
+        match &line {
+            Cow::Borrowed(text) => result += &text[idx..end],
+            Cow::Owned(text) => {
+                let output = result.to_mut();
+                let mut start = idx;
+                let next = idx + len;
+                while let Some(esc) = escapes.next_if(|esc| {
+                    if esc.offset != next {
+                        return esc.offset < next;
+                    }
+                    // Keep escapes on their original side of the hyphen.
+                    next == text.len() || (!esc.after_marker && breaks.binary_search(&next).is_ok())
+                }) {
+                    let offset = esc.offset.min(end);
+                    output.push_str(&text[start..offset]);
+                    output.push_str(esc.sequence);
+                    start = offset;
+                }
+                output.push_str(&text[start..end]);
+            }
         }
 
         if !last_word.penalty.is_empty() {
             result.to_mut().push_str(last_word.penalty);
+        }
+
+        // Keep full and color resets ahead of the next line's indent.
+        while let Some(esc) = escapes.next_if(|esc| esc.offset == idx + len && esc.resets_color()) {
+            result.to_mut().push_str(esc.sequence);
         }
 
         lines.push(result);
@@ -505,6 +672,153 @@ mod tests {
     #[test]
     fn hyphens() {
         assert_eq!(wrap("foo-bar", 5), vec!["foo-", "bar"]);
+    }
+
+    #[test]
+    fn soft_hyphens() {
+        let text = "A text with ex\u{ad}pli\u{ad}cit soft-hyp\u{ad}hens";
+        assert_eq!(wrap(text, 80), vec!["A text with explicit soft-hyphens"]);
+        assert_eq!(
+            wrap(text, 18),
+            vec!["A text with expli-", "cit soft-hyphens"]
+        );
+    }
+
+    #[test]
+    fn soft_hyphens_without_forced_breaks() {
+        let options = Options::new(3).break_words(false);
+        assert_eq!(wrap("ab\u{ad}cd", &options), vec!["ab-", "cd"]);
+        let options = options.word_splitter(WordSplitter::NoHyphenation);
+        assert_eq!(wrap("ab\u{ad}cd", &options), vec!["abcd"]);
+        let options = options.word_splitter(WordSplitter::Custom(|_| vec![1]));
+        assert_eq!(wrap("ab\u{ad}cd", options), vec!["a-", "bcd"]);
+    }
+
+    #[test]
+    #[cfg(feature = "hyphenation")]
+    fn soft_hyphens_override_dictionary_breaks() {
+        let dictionary = Standard::from_embedded(Language::EnglishUS).unwrap();
+        let options = Options::new(10)
+            .break_words(false)
+            .word_splitter(WordSplitter::Hyphenation(dictionary));
+        assert_eq!(
+            wrap("par\u{ad}ticipation", options),
+            vec!["par-", "ticipation"]
+        );
+    }
+
+    #[test]
+    fn soft_hyphens_at_boundaries() {
+        let options = Options::new(3).wrap_algorithm(WrapAlgorithm::FirstFit);
+        assert_eq!(
+            wrap("\u{ad}ab\u{ad}\u{ad}cd\u{ad}", options),
+            vec!["ab-", "cd"]
+        );
+        assert_eq!(wrap("ab\u{ad}cd", 4), vec!["abcd"]);
+        assert_eq!(wrap("ab\u{ad}cd", 2), vec!["ab", "cd"]);
+        assert_eq!(wrap("a\u{ad}b", 1), vec!["a", "b"]);
+        assert_eq!(wrap("\u{ad}", 0), vec![""]);
+        let options = Options::new(3).subsequent_indent(" ");
+        assert_eq!(wrap("ab\u{ad}cd", options), vec!["ab-", " cd"]);
+    }
+
+    #[test]
+    fn soft_hyphens_with_color_and_wide_characters() {
+        let text = "\x1b[31m界\u{ad}go\x1b[0m";
+        assert_eq!(wrap(text, 3), vec!["\x1b[31m界-", "go\x1b[0m"]);
+        let options = Options::new(3).word_separator(WordSeparator::AsciiSpace);
+        assert_eq!(wrap(text, options), vec!["\x1b[31m界-", "go\x1b[0m"]);
+    }
+
+    #[test]
+    fn soft_hyphens_next_to_ansi_sequences() {
+        for forced in [false, true] {
+            let options = Options::new(2).break_words(forced);
+            assert_eq!(
+                wrap("\x1b[31ma\x1b[0m\u{ad}界", &options),
+                vec!["\x1b[31ma\x1b[0m-", "界"]
+            );
+            assert_eq!(
+                wrap("a\u{ad}\x1b[32m界\x1b[0m", options),
+                vec!["a-", "\x1b[32m界\x1b[0m"]
+            );
+        }
+        assert_eq!(
+            wrap("\x1b[31ma-\x1b[0m\u{ad}bc", 3),
+            vec!["\x1b[31ma-\x1b[0m", "bc"]
+        );
+    }
+
+    #[test]
+    fn soft_hyphens_keep_color_resets_before_indent() {
+        let options = Options::new(3).subsequent_indent(">");
+        assert_eq!(
+            wrap("\x1b[31mab\u{ad}\x1b[0mcd", &options),
+            vec!["\x1b[31mab-\x1b[0m", ">cd"]
+        );
+        assert_eq!(
+            wrap("\x1b[31mab\u{ad}\x1b[39;49mcd", options),
+            vec!["\x1b[31mab-\x1b[39;49m", ">cd"]
+        );
+    }
+
+    #[test]
+    fn soft_hyphens_inside_ansi_sequences() {
+        let text = "\x1b]0;one-two\u{ad} three\x07ab\u{ad}cd";
+        assert_eq!(
+            wrap(text, 3),
+            vec!["\x1b]0;one-two\u{ad} three\x07ab-", "cd"]
+        );
+        let options = Options::new(3)
+            .word_separator(WordSeparator::AsciiSpace)
+            .word_splitter(WordSplitter::NoHyphenation);
+        assert_eq!(
+            wrap("\x1b]0;one-two three\x07ab\u{ad}cd", options),
+            vec!["\x1b]0;one-two three\x07abc", "d"]
+        );
+    }
+
+    #[test]
+    fn soft_hyphens_disabled_preserve_ansi_positions() {
+        let options = Options::new(2)
+            .word_separator(WordSeparator::AsciiSpace)
+            .word_splitter(WordSplitter::NoHyphenation)
+            .wrap_algorithm(WrapAlgorithm::FirstFit)
+            .subsequent_indent(">");
+        assert_eq!(
+            wrap("\x1b[31ma\u{ad}b\x1b[39;49mc", &options),
+            wrap("\x1b[31mab\x1b[39;49mc", options)
+        );
+    }
+
+    #[test]
+    fn soft_hyphens_in_titles_keep_indentation() {
+        let options = Options::new(10)
+            .word_separator(WordSeparator::AsciiSpace)
+            .subsequent_indent(">");
+        assert_eq!(
+            wrap("x\n\x1b]0;t\u{ad}\x07", options),
+            vec!["x", ">\x1b]0;t\u{ad}\x07"]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "unicode-width")]
+    fn soft_hyphens_before_combining_marks() {
+        let options = Options::new(1)
+            .word_separator(WordSeparator::AsciiSpace)
+            .wrap_algorithm(WrapAlgorithm::FirstFit);
+        assert_eq!(wrap("a\u{ad}\u{301}b", options), vec!["a\u{301}", "b"]);
+    }
+
+    #[test]
+    fn soft_hyphens_next_to_custom_splits() {
+        let splitter =
+            WordSplitter::Custom(|word| word.match_indices('_').map(|(idx, _)| idx + 1).collect());
+        let options = Options::new(80).word_splitter(splitter.clone());
+        assert_eq!(wrap("a_\u{ad} b", options), vec!["a_ b"]);
+        let options = Options::new(3).word_splitter(splitter);
+        assert_eq!(wrap("a_\u{ad} b", options), vec!["a_", "b"]);
     }
 
     #[test]
