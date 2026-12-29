@@ -222,19 +222,24 @@ pub(crate) fn wrap_single_line_slow_path<'a>(
     options: &Options<'_>,
     lines: &mut Vec<Cow<'a, str>>,
 ) {
-    let initial_width = options
-        .width
-        .saturating_sub(display_width(options.initial_indent));
+    // Only the first line of the output gets the initial indent. Later
+    // paragraphs start with the subsequent indent.
+    let first_indent = if lines.is_empty() {
+        options.initial_indent
+    } else {
+        options.subsequent_indent
+    };
+    let first_width = options.width.saturating_sub(display_width(first_indent));
     let subsequent_width = options
         .width
         .saturating_sub(display_width(options.subsequent_indent));
-    let line_widths = [initial_width, subsequent_width];
+    let line_widths = [first_width, subsequent_width];
 
     let words = options.word_separator.find_words(line);
     let split_words = split_words(words, &options.word_splitter);
     let broken_words = if options.break_words {
         let mut broken_words = break_words(split_words, line_widths[1]);
-        if !options.initial_indent.is_empty() {
+        if !first_indent.is_empty() && lines.is_empty() {
             // Without this, the first word will always go into the
             // first line. However, since we break words based on the
             // _second_ line width, it can be wrong to unconditionally
@@ -732,6 +737,24 @@ mod tests {
         assert_eq!(
             wrap(&format!("{} {}", green_hello, blue_world), 6),
             vec![green_hello, blue_world],
+        );
+    }
+
+    #[test]
+    fn subsequent_indent_after_newline() {
+        let options = Options::new(16).subsequent_indent("    ");
+        assert_eq!(
+            wrap("First line\nsecond line here", options),
+            vec!["First line", "    second line", "    here"]
+        );
+    }
+
+    #[test]
+    fn initial_indent_does_not_narrow_later_paragraphs() {
+        let options = Options::new(16).initial_indent("    ");
+        assert_eq!(
+            wrap("one\ntwo three four five", options),
+            vec!["    one", "two three four", "five"]
         );
     }
 }
